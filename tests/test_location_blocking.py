@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+from unittest.mock import patch
+
 from odoo.tests.common import TransactionCase
 from odoo.tests import tagged
 from odoo.exceptions import UserError
@@ -1089,5 +1091,183 @@ class TestLocationBlocking(TransactionCase):
         # Cancellation must be allowed to release the trapped stock
         move._action_cancel()
         self.assertEqual(move.state, 'cancel')
+
+    def test_rackeo_quarantine_preblocks_before_validate(self):
+        """COMEX Rackeo without Vo.Bo. pre-blocks destination to WH/Cuarentena before super()."""
+        from odoo.addons.stock.models.stock_picking import Picking as BaseStockPicking
+
+        product = self.env['product.product'].create({
+            'name': 'COMEX Preblock Test Product',
+            'type': 'consu',
+            'is_storable': True,
+        })
+        warehouse = self.env['stock.warehouse'].search([], limit=1)
+        picking_type = self.env['stock.picking.type'].create({
+            'name': 'Rackeo',
+            'code': 'internal',
+            'sequence_code': 'RACK_PRE',
+            'warehouse_id': warehouse.id,
+        })
+        partner = self.env['res.partner'].create({'name': 'COMEX Preblock Partner'})
+        po_no_vobo = self.env['purchase.order'].create({
+            'partner_id': partner.id,
+            'name': 'PO_PREBLOCK_NO_VOBO',
+            'check_commertial': False,
+        })
+
+        picking = self.env['stock.picking'].create({
+            'picking_type_id': picking_type.id,
+            'origin': 'COMEX: PO_PREBLOCK_NO_VOBO',
+            'location_id': self.pasillo_a.id,
+            'location_dest_id': self.pos1.id,
+        })
+        self.env['stock.move'].create({
+            'name': 'Rackeo Preblock Move',
+            'product_id': product.id,
+            'product_uom_qty': 1.0,
+            'product_uom': product.uom_id.id,
+            'picking_id': picking.id,
+            'location_id': self.pasillo_a.id,
+            'location_dest_id': self.pos1.id,
+            'quantity': 1.0,
+        })
+        picking.action_confirm()
+
+        super_snapshots = []
+        orig_base_validate = BaseStockPicking.button_validate
+
+        def spy_base_validate(rec):
+            super_snapshots.append((
+                self.pos1.location_id.id,
+                bool(rec.env.context.get('skip_blocking_check')),
+            ))
+            return orig_base_validate(rec)
+
+        with patch.object(BaseStockPicking, 'button_validate', autospec=True, side_effect=spy_base_validate):
+            picking.button_validate()
+
+        self.assertEqual(super_snapshots, [(self.location_blocked_cuarentena.id, True)])
+        self.assertEqual(self.pos1.location_id.id, self.location_blocked_cuarentena.id)
+        self.assertEqual(self.pos1.original_parent_id.id, self.pasillo_a.id)
+
+        # Clean up stock and verify Rackeo WITH Vo.Bo. does NOT pre-block
+        po_no_vobo.write({'check_commertial': True})
+        self.env['stock.quant'].search([('location_id', '=', self.pos1.id)]).unlink()
+
+        self.env['purchase.order'].create({
+            'partner_id': partner.id,
+            'name': 'PO_PREBLOCK_VOBO',
+            'check_commertial': True,
+        })
+        picking_vobo = self.env['stock.picking'].create({
+            'picking_type_id': picking_type.id,
+            'origin': 'COMEX: PO_PREBLOCK_VOBO',
+            'location_id': self.pasillo_a.id,
+            'location_dest_id': self.pos1.id,
+        })
+        self.env['stock.move'].create({
+            'name': 'Rackeo Preblock Move VoBo',
+            'product_id': product.id,
+            'product_uom_qty': 1.0,
+            'product_uom': product.uom_id.id,
+            'picking_id': picking_vobo.id,
+            'location_id': self.pasillo_a.id,
+            'location_dest_id': self.pos1.id,
+            'quantity': 1.0,
+        })
+        picking_vobo.action_confirm()
+
+        super_snapshots.clear()
+        with patch.object(BaseStockPicking, 'button_validate', autospec=True, side_effect=spy_base_validate):
+            picking_vobo.button_validate()
+
+        self.assertEqual(super_snapshots, [(self.pasillo_a.id, False)])
+        self.assertEqual(self.pos1.location_id.id, self.pasillo_a.id)
+        self.assertFalse(self.pos1.original_parent_id)
+
+    def test_rackeo_quarantine_rollback_on_failure_and_wizard(self):
+        """Pre-blocked location is restored if validation raises or returns a wizard."""
+        from odoo.addons.stock.models.stock_picking import Picking as BaseStockPicking
+
+        product = self.env['product.product'].create({
+            'name': 'COMEX Rollback Test Product',
+            'type': 'consu',
+            'is_storable': True,
+        })
+        warehouse = self.env['stock.warehouse'].search([], limit=1)
+        picking_type = self.env['stock.picking.type'].create({
+            'name': 'Rackeo',
+            'code': 'internal',
+            'sequence_code': 'RACK_RB',
+            'warehouse_id': warehouse.id,
+        })
+        partner = self.env['res.partner'].create({'name': 'COMEX Rollback Partner'})
+        self.env['purchase.order'].create({
+            'partner_id': partner.id,
+            'name': 'PO_ROLLBACK_123',
+            'check_commertial': False,
+        })
+        picking = self.env['stock.picking'].create({
+            'picking_type_id': picking_type.id,
+            'origin': 'COMEX: PO_ROLLBACK_123',
+            'location_id': self.pasillo_a.id,
+            'location_dest_id': self.pos1.id,
+        })
+        self.env['stock.move'].create({
+            'name': 'Rackeo Rollback Move',
+            'product_id': product.id,
+            'product_uom_qty': 1.0,
+            'product_uom': product.uom_id.id,
+            'picking_id': picking.id,
+            'location_id': self.pasillo_a.id,
+            'location_dest_id': self.pos1.id,
+            'quantity': 1.0,
+        })
+        picking.action_confirm()
+
+        # 1. Validation raises UserError -> location restored
+        with patch.object(
+            BaseStockPicking,
+            'button_validate',
+            autospec=True,
+            side_effect=UserError('Simulated validation failure'),
+        ):
+            with self.assertRaises(UserError):
+                picking.button_validate()
+
+        self.assertEqual(self.pos1.location_id.id, self.pasillo_a.id)
+        self.assertFalse(self.pos1.original_parent_id)
+        self.assertFalse(
+            self.env['stock.location.block.history'].search([
+                ('location_id', '=', self.pos1.id),
+                ('block_reason', 'ilike', 'PO_ROLLBACK_123'),
+            ])
+        )
+
+        # 2. Validation returns backorder wizard (state != done) -> location restored
+        wizard_action = {'type': 'ir.actions.act_window', 'res_model': 'stock.backorder.confirmation'}
+        with patch.object(
+            BaseStockPicking,
+            'button_validate',
+            autospec=True,
+            return_value=wizard_action,
+        ):
+            res = picking.button_validate()
+
+        self.assertEqual(res, wizard_action)
+        self.assertEqual(self.pos1.location_id.id, self.pasillo_a.id)
+        self.assertFalse(self.pos1.original_parent_id)
+
+        # 3. Pre-existing stock in non-N1 bin is not pre-blocked
+        quant = self.env['stock.quant'].create({
+            'product_id': product.id,
+            'location_id': self.pos1.id,
+            'quantity': 2.0,
+            'company_id': self.env.company.id,
+        })
+        self.assertFalse(picking._can_preblock_rackeo_destination(self.pos1, picking.move_ids))
+        quant.unlink()
+
+
 
 
